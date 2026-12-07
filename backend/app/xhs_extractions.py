@@ -16,6 +16,7 @@ JSON_COLUMNS = {
     "field_sources_json": ("field_sources", {}),
     "diagnostics_json": ("diagnostics", {}),
     "body_evidence_json": ("body_evidence", {}),
+    "body_rich_json": ("body_rich", []),
 }
 
 
@@ -136,8 +137,15 @@ class XiaohongshuExtractionService:
         )
         return self.get_by_id(workspace_id, extraction_id) or {}
 
-    def enqueue_results(self, workspace_id: str, payload: dict[str, Any], limit: int = 6) -> int:
-        """Automatically queue Xiaohongshu originals from a radar run or topic search."""
+    def enqueue_results(
+        self,
+        workspace_id: str,
+        payload: dict[str, Any],
+        limit: int = 30,
+        *,
+        archive_enqueue: Any | None = None,
+    ) -> int:
+        """Queue actual new strict archives; skipped candidates never consume the budget."""
         summary = payload.get("summary") if isinstance(payload.get("summary"), dict) else json_loads(payload.get("summary_json"), {})
         candidates: list[tuple[str, str, str]] = []
         for recommendation in (summary or {}).get("recommendations", []):
@@ -161,14 +169,33 @@ class XiaohongshuExtractionService:
             raw = item.get("raw") if isinstance(item.get("raw"), dict) else json_loads(item.get("raw_json"), {})
             candidates.append((str(item.get("url") or ""), str(item.get("title") or ""), str((raw or {}).get("search_query") or (summary or {}).get("query") or "")))
         added, seen = 0, set()
+        # Every Xiaohongshu card surfaced by one radar refresh must receive a
+        # strict archive job.  The archive worker remains serial, so widening
+        # this intake does not run multiple browser collectors concurrently.
+        target = max(1, min(int(limit), 30))
         for url, title, query_text in candidates:
             public_url = self._public_url(url)
             if not public_url or public_url in seen:
                 continue
             seen.add(public_url)
-            if self.enqueue(workspace_id, public_url, search_keyword=query_text, title_hint=title):
-                added += 1
-            if len(seen) >= max(1, min(int(limit), 12)):
+            record = self.ensure_archive_record(
+                workspace_id, public_url, search_keyword=query_text, title_hint=title,
+            )
+            if record.get("archive_status") == "COMPLETE":
+                continue
+            active = self.db.one(
+                """SELECT id FROM xhs_archive_jobs WHERE workspace_id=? AND extraction_id=?
+                AND status IN ('QUEUED','RUNNING','PAUSED') ORDER BY created_at DESC LIMIT 1""",
+                (workspace_id, record["id"]),
+            )
+            if active:
+                continue
+            if archive_enqueue is None:
+                from .xhs_archive import xhs_archive_service
+                archive_enqueue = xhs_archive_service.enqueue
+            archive_enqueue(workspace_id, str(record["id"]))
+            added += 1
+            if added >= target:
                 break
         return added
 
@@ -240,6 +267,7 @@ class XiaohongshuExtractionService:
         )
         if archive:
             archive["body_evidence"] = json_loads(archive.pop("body_evidence_json", None), {})
+            archive["body_rich"] = json_loads(archive.pop("body_rich_json", None), [])
             assets = self.db.all(
                 "SELECT * FROM xhs_post_assets WHERE workspace_id=? AND archive_id=? ORDER BY role,ordinal",
                 (workspace_id, archive["id"]),

@@ -374,7 +374,12 @@ class PlatformBrowserCollector:
                         == urllib.parse.parse_qs(target.query).get("keyword")
                     )
                     _debug_platform(f"search:{platform}:goto-start")
-                    if not (same_search and page.locator(selector).count() > 0):
+                    if same_search and page.locator(selector).count() > 0:
+                        # A radar refresh must fetch a fresh platform result page.
+                        # Reusing the DOM here made repeated clicks look successful
+                        # while returning the exact cards from the previous run.
+                        page.reload(wait_until="domcontentloaded", timeout=10000)
+                    else:
                         page.goto(target_url, wait_until="domcontentloaded", timeout=10000)
                     _debug_platform(f"search:{platform}:goto-done")
                     try:
@@ -861,23 +866,74 @@ class PlatformBrowserCollector:
                           for (const key of ['__INITIAL_STATE__','__INITIAL_DATA__','__APOLLO_STATE__']) {
                             try { if (window[key] && typeof window[key]==='object') stateRoots.push(window[key]); } catch {}
                           }
-                          const seen=new WeakSet(); let exact=null;
+                          const seen=new WeakSet(); const exactCandidates=[];
                           const walk=(value,depth=0)=>{
-                            if (exact || !value || typeof value!=='object' || depth>12 || seen.has(value)) return;
+                            if (!value || typeof value!=='object' || depth>12 || seen.has(value)) return;
                             seen.add(value);
                             let id='';
                             for (const key of ['noteId','note_id','postId','post_id','id']) {
                               try { if (typeof value[key]==='string') { id=value[key]; if(id===targetId) break; } } catch {}
                             }
-                            if (id===targetId && (typeof value.desc==='string' || Array.isArray(value.imageList) || Array.isArray(value.images))) exact=value;
-                            if (exact) return;
+                            if (id===targetId) exactCandidates.push(value);
                             try { for (const child of Object.values(value)) walk(child,depth+1); } catch {}
                           };
                           stateRoots.forEach(root=>walk(root));
-                          const rawFromState=exact && ['desc','noteDesc','description','content'].map(k=>exact[k]).find(v=>typeof v==='string');
+                          const bodyField=value=>['desc','noteDesc','description','content'].find(k=>typeof value?.[k]==='string')||'';
+                          const score=value=>{
+                            const field=bodyField(value); let total=0;
+                            if(field==='desc'||field==='noteDesc') total+=40;
+                            else if(field) total+=10;
+                            if(Array.isArray(value?.imageList)||Array.isArray(value?.image_list)||Array.isArray(value?.images)) total+=25;
+                            if(typeof value?.title==='string'||typeof value?.noteTitle==='string') total+=10;
+                            if(value?.user||value?.author) total+=5;
+                            if(String(value?.noteId||value?.note_id||value?.postId||value?.post_id||value?.id||'')===targetId) total+=20;
+                            return total;
+                          };
+                          exactCandidates.sort((a,b)=>score(b)-score(a)||String(b?.[bodyField(b)]||'').length-String(a?.[bodyField(a)]||'').length);
+                          const exact=exactCandidates[0]||null;
+                          const selectedBodyField=bodyField(exact);
+                          const rawFromState=selectedBodyField ? exact[selectedBodyField] : null;
                           const domBody=firstVisible(['[data-testid="note-content"]','[data-testid="post-content"]','#detail-desc','.note-content .desc','[class*="note-detail"] [class*="desc"]']);
                           const bodyRaw=typeof rawFromState==='string' ? rawFromState : (domBody ? (domBody.innerText ?? domBody.textContent ?? '') : null);
                           const bodySource=typeof rawFromState==='string' ? 'embedded_state' : (domBody ? 'expanded_dom' : 'unavailable');
+                          const bestImageUrl=img=>{
+                            const srcset=(img.getAttribute('srcset')||'').split(',').map(v=>v.trim().split(/\s+/)[0]).filter(Boolean);
+                            return [img.currentSrc,...srcset,img.src,img.getAttribute('data-src'),img.getAttribute('data-original')].find(v=>typeof v==='string'&&/^https?:/.test(v))||'';
+                          };
+                          const richTokens=[];
+                          const blockTags=new Set(['address','article','aside','blockquote','div','figcaption','figure','footer','h1','h2','h3','h4','h5','h6','header','li','main','nav','ol','p','pre','section','ul']);
+                          const pushBreak=()=>{
+                            const last=richTokens[richTokens.length-1];
+                            if(!last||last.type!=='break')richTokens.push({type:'break'});
+                          };
+                          const pushText=text=>{
+                            if(!text)return;
+                            const last=richTokens[richTokens.length-1];
+                            if(last?.type==='text')last.text+=text;
+                            else richTokens.push({type:'text',text});
+                          };
+                          const emitRich=node=>{
+                            if(!node||richTokens.length>=5000)return;
+                            if(node.nodeType===Node.TEXT_NODE){pushText(node.nodeValue||'');return;}
+                            if(node.nodeType!==Node.ELEMENT_NODE)return;
+                            const tag=node.tagName.toLowerCase();
+                            if(['script','style','noscript','template'].includes(tag))return;
+                            if(tag==='br'){pushBreak();return;}
+                            if(tag==='img'){
+                              const url=bestImageUrl(node); const rect=node.getBoundingClientRect();
+                              richTokens.push(url?{type:'inline_image',alt:node.getAttribute('alt')||'',sourceUrl:url,width:node.naturalWidth||Math.round(rect.width)||null,height:node.naturalHeight||Math.round(rect.height)||null}:{type:'unresolved',kind:'inline_image',label:'[未解析图片表情]'});
+                              return;
+                            }
+                            if(tag==='svg'){richTokens.push({type:'unresolved',kind:'inline_svg',label:'[未解析SVG表情]'});return;}
+                            const block=blockTags.has(tag);
+                            if(block&&richTokens.length)pushBreak();
+                            if(tag==='li')pushText(node.parentElement?.tagName?.toLowerCase()==='ol'?`${[...node.parentElement.children].indexOf(node)+1}. `:'• ');
+                            for(const child of node.childNodes)emitRich(child);
+                            if(block)pushBreak();
+                          };
+                          if(domBody){emitRich(domBody);while(richTokens[0]?.type==='break')richTokens.shift();while(richTokens[richTokens.length-1]?.type==='break')richTokens.pop();}
+                          const domVisibleText=domBody ? (domBody.innerText ?? domBody.textContent ?? '') : null;
+                          const richAlignment=typeof bodyRaw==='string' && typeof domVisibleText==='string' ? (bodyRaw===domVisibleText ? 'EXACT' : 'MISMATCH') : 'UNAVAILABLE';
                           const stateImages=exact && (exact.imageList || exact.image_list || exact.images);
                           const pickUrl=item=>{
                             if(typeof item==='string') return item;
@@ -910,7 +966,9 @@ class PlatformBrowserCollector:
                           const author=(exact && String(exact.user?.nickname||exact.author?.name||'')) || meta('meta[name="author"]') || firstVisible(['[data-testid="author-name"]','a[href*="/user/profile"] [class*="name"]'])?.innerText || '';
                           const publishedAt=(exact && String(exact.time||exact.publishTime||exact.publish_time||'')) || meta('meta[property="article:published_time"]') || '';
                           const coverUrl=meta('meta[property="og:image"]');
-                          return {bodyRaw,bodySource,bodyVerified:bodySource==='embedded_state',images,expectedImageCount:expected,orderedBy,coverUrl,observedId,title,author,publishedAt,canonical,videoCount:document.querySelectorAll('video').length,pageTitle:document.title,finalUrl:location.href,visibleText:(document.body?.innerText||'').slice(0,5000)};
+                          const selectedScore=score(exact);
+                          const bodyVerified=bodySource==='embedded_state' && (selectedBodyField==='desc'||selectedBodyField==='noteDesc') && selectedScore>=60;
+                          return {bodyRaw,bodySource,bodyVerified,bodyRich:richTokens,richAlignment,stateCandidateCount:exactCandidates.length,selectedStateScore:selectedScore,selectedBodyField,images,expectedImageCount:expected,orderedBy,coverUrl,observedId,title,author,publishedAt,canonical,videoCount:document.querySelectorAll('video').length,pageTitle:document.title,finalUrl:location.href,visibleText:(document.body?.innerText||'').slice(0,5000)};
                         }""",
                         target_post_id,
                     )
@@ -960,6 +1018,23 @@ class PlatformBrowserCollector:
                             "role": "cover", "ordinal": 1, "source_url": cover_url,
                             "source_kind": "og_image", "ordered_by": "cover_metadata",
                         })
+                    for token_index, token in enumerate(data.get("bodyRich") or []):
+                        if not isinstance(token, dict) or token.get("type") != "inline_image":
+                            continue
+                        inline_url = str(token.get("sourceUrl") or "")
+                        if not inline_url.startswith(("http://", "https://")):
+                            continue
+                        candidates.append({
+                            "role": "media_part",
+                            "ordinal": token_index + 1,
+                            "source_url": inline_url,
+                            "source_kind": "body_dom_inline_image",
+                            "ordered_by": "body_dom_order",
+                            "subtype": "inline_image",
+                            "token_index": token_index,
+                            "width": token.get("width"),
+                            "height": token.get("height"),
+                        })
 
                     response_by_url = {str(response.url): response for response in observed_responses}
                     assets: list[dict[str, Any]] = []
@@ -1007,6 +1082,15 @@ class PlatformBrowserCollector:
                             "error_code": error_code if payload is None else "",
                             "rendition": "browser_returned",
                         })
+                    body_rich: list[dict[str, Any]] = []
+                    for token_index, token in enumerate(data.get("bodyRich") or []):
+                        if not isinstance(token, dict):
+                            continue
+                        clean_token = {key: value for key, value in token.items() if key != "sourceUrl"}
+                        if token.get("type") == "inline_image" and str(token.get("sourceUrl") or "").startswith(("http://", "https://")):
+                            clean_token["asset_role"] = "media_part"
+                            clean_token["asset_ordinal"] = token_index + 1
+                        body_rich.append(clean_token)
                     result = {
                         "target_post_id": target_post_id,
                         "observed_post_id": observed_post_id,
@@ -1017,10 +1101,17 @@ class PlatformBrowserCollector:
                         "body_raw": data.get("bodyRaw"),
                         "body_source": str(data.get("bodySource") or "unavailable"),
                         "body_verified": bool(data.get("bodyVerified")),
+                        "body_rich": body_rich,
+                        "body_rich_alignment": str(data.get("richAlignment") or "UNAVAILABLE"),
                         "body_evidence": {
                             "source": str(data.get("bodySource") or "unavailable"),
                             "character_count": len(data.get("bodyRaw") or ""),
                             "same_post_id": True,
+                            "state_candidate_count": int(data.get("stateCandidateCount") or 0),
+                            "selected_state_score": int(data.get("selectedStateScore") or 0),
+                            "selected_body_field": str(data.get("selectedBodyField") or ""),
+                            "expanded_before_read": True,
+                            "rich_alignment": str(data.get("richAlignment") or "UNAVAILABLE"),
                         },
                         "expected_image_count": data.get("expectedImageCount"),
                         "video_count": int(data.get("videoCount") or 0),

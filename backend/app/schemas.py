@@ -255,6 +255,17 @@ class XiaohongshuArchiveRequest(BaseModel):
         return self
 
 
+class XiaohongshuArchiveBatchItem(BaseModel):
+    url: HttpUrl
+    title: str = Field(default="", max_length=500)
+    search_keyword: str = Field(default="", max_length=180)
+
+
+class XiaohongshuArchiveBatchRequest(BaseModel):
+    workspace_id: str
+    items: list[XiaohongshuArchiveBatchItem] = Field(min_length=1, max_length=100)
+
+
 class TopicDiscoveryCreate(BaseModel):
     """Turn selected public-search sources into a normal copy-workflow task."""
 

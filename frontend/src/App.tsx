@@ -12,7 +12,7 @@ import type {
   Bootstrap, ContentType, DeepSeekSettings, Draft, LifeCase, LifeCaseVariant, LocalProxySettings, ProductDeliverables,
   Review, SkillStatus, Source, Task, TaskDetail, WorkspaceProfile,
   TopicMonitor, TopicRadarItem, TopicRadarRecommendation, TopicRadarRun, TopicSearchResponse,
-  PlatformSearchLink, PlatformBrowserStatus, XiaohongshuExtraction,
+  PlatformSearchLink, PlatformBrowserStatus, XiaohongshuExtraction, XiaohongshuArchive, XiaohongshuArchiveBatch,
 } from './types'
 
 type Section = 'create' | 'radar' | 'works' | 'settings'
@@ -1198,7 +1198,7 @@ function recommendationOriginalPost(value: TopicRadarRecommendation | string | n
     try {
       const parsed = new URL(url)
       const host = parsed.hostname.toLowerCase()
-      if ((host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com')) && /\/(explore|discovery\/item)\//.test(parsed.pathname)) {
+      if ((host === 'xiaohongshu.com' || host.endsWith('.xiaohongshu.com')) && /\/(explore|discovery\/item|search_result)\//.test(parsed.pathname)) {
         return { url, label: '小红书原帖', platform: 'xiaohongshu' as const }
       }
       if ((host === 'douyin.com' || host.endsWith('.douyin.com')) && /\/(video|note)\//.test(parsed.pathname)) {
@@ -1209,9 +1209,49 @@ function recommendationOriginalPost(value: TopicRadarRecommendation | string | n
   return null
 }
 
+function xhsPostId(url: string) {
+  try {
+    return new URL(url).pathname.match(/\/(?:explore|discovery\/item|search_result)\/([A-Za-z0-9]+)/)?.[1] || ''
+  } catch { return '' }
+}
+
+function xhsExtractionKey(url: string) {
+  const postId = xhsPostId(url)
+  return postId ? `post:${postId}` : url
+}
+
+function indexXhsExtractions(items: XiaohongshuExtraction[]) {
+  return Object.fromEntries(items.map(item => [xhsExtractionKey(item.url), item]))
+}
+
+function findXhsExtraction(items: Record<string, XiaohongshuExtraction>, url: string) {
+  return items[xhsExtractionKey(url)] || items[url]
+}
+
 function runRecommendations(run?: TopicRadarRun | null) {
   const values = (run?.summary?.recommendations || run?.summary?.recommended_topics || []) as unknown[]
   return values.filter((item): item is TopicRadarRecommendation | string => typeof item === 'string' || (Boolean(item) && typeof item === 'object'))
+}
+
+function XhsRichBody({ archive }: { archive: XiaohongshuArchive }) {
+  const tokens = archive.body_rich || []
+  const inlineAssets = new Map(
+    archive.assets.filter(asset => asset.role === 'media_part').map(asset => [asset.ordinal, asset]),
+  )
+  if (!tokens.length) return <pre className="xhs-reading-copy">{archive.body_raw}</pre>
+  return <div className="xhs-rich-copy" aria-label="正文原貌视图">
+    {tokens.map((token, index) => {
+      if (token.type === 'text') return <span key={index}>{token.text}</span>
+      if (token.type === 'break') return <br key={index} />
+      if (token.type === 'inline_image') {
+        const asset = inlineAssets.get(Number(token.asset_ordinal))
+        return asset?.download_url
+          ? <img key={index} src={apiUrl(asset.download_url)} alt={token.alt || '原文内联表情'} className="xhs-inline-image" />
+          : <span key={index} className="xhs-unresolved-inline">{token.alt || '[图片表情未保存]'}</span>
+      }
+      return <span key={index} className="xhs-unresolved-inline">{token.label || '[未解析的原文元素]'}</span>
+    })}
+  </div>
 }
 
 function XhsExtractionPanel({ extraction, onArchive, archiving = false }: {
@@ -1226,6 +1266,7 @@ function XhsExtractionPanel({ extraction, onArchive, archiving = false }: {
   const archivePending = archiving || archiveJob?.status === 'QUEUED' || archiveJob?.status === 'RUNNING'
   const pending = extraction.status === 'queued' || extraction.status === 'extracting' || extraction.status === 'ready_to_archive' || archivePending
   const archivePaused = archiveJob?.status === 'PAUSED'
+  const needsParserUpgrade = Boolean(archive && !['xhs-parser-v3', 'xhs-parser-v4'].includes(archive.parser_version || ''))
   const savedImages = archive?.assets.filter(item => item.role === 'carousel' && item.status === 'SAVED') || []
   const cover = archive?.assets.find(item => item.role === 'cover' && item.status === 'SAVED')
   const expectedImages = archiveJob?.progress.expected_asset_count ?? extraction.expected_asset_count
@@ -1242,26 +1283,26 @@ function XhsExtractionPanel({ extraction, onArchive, archiving = false }: {
             : extraction.status === 'identity_mismatch' ? '帖子 ID 不一致，已拒绝覆盖'
             : extraction.status === 'unavailable' ? '原帖已失效或不可访问' : '暂时无法提取'
   if (successful) return <details className="xhs-copy-disclosure">
-    <summary><span><FileText />{archive ? '查看归档内容' : '查看页面内容'}</span><b>{statusLabel} <ChevronDown /></b></summary>
+    <summary><span><FileText />查看原文</span><b>{statusLabel} <ChevronDown /></b></summary>
     <section className="xhs-extraction-panel ready">
       <header><div><span className="platform-dot xhs">小</span><strong>{archivePending && <LoaderCircle className="spin" />}{archivePending ? archiveJob?.progress.message || '正在归档' : statusLabel}</strong></div>{archive && <b>{savedImages.length}/{expectedImages ?? '未知'} 张原图</b>}</header>
       <div className="xhs-extraction-meta"><span>{extraction.author || '作者未读取'}</span>{extraction.published_at && <span>{extraction.published_at}</span>}{extraction.tags?.length > 0 && <span>{extraction.tags.slice(0, 6).join(' ')}</span>}</div>
       {archive?.body_raw != null
-        ? <><small className="radar-summary-label">原始正文 · 来源：{archive.body_source}</small><pre className="xhs-reading-copy">{archive.body_raw}</pre></>
+        ? <><small className="radar-summary-label">逐字原文 · 来源：{archive.body_source} · 原始换行、空格、符号与 Emoji 已保留</small><pre className="xhs-reading-copy" aria-label="逐字原文">{archive.body_raw}</pre>{Boolean(archive.body_rich?.length) && <details className="xhs-raw-proof"><summary>查看原帖页面排版参考</summary><XhsRichBody archive={archive} /></details>}</>
         : <><small className="radar-summary-label">页面可见内容（尚未验证为原始全文）</small><pre className="xhs-reading-copy">{extraction.body || extraction.merged_copy || extraction.image_text || [extraction.video_subtitle, extraction.video_speech].filter(Boolean).join('\n\n')}</pre></>}
-      {(savedImages.length > 0 || cover) && <div className="xhs-archive-images">
+      {(savedImages.length > 0 || cover) && <><small className="radar-summary-label">原帖图片 · {savedImages.length + (cover ? 1 : 0)} 张已保存</small><div className="xhs-archive-images">
         {cover?.download_url && <figure><img src={apiUrl(cover.download_url)} alt="小红书封面原始响应" /><figcaption>封面 · {cover.width || '?'}×{cover.height || '?'} · {cover.extension || ''}</figcaption></figure>}
         {savedImages.map(asset => asset.download_url && <figure key={asset.id}><img src={apiUrl(asset.download_url)} alt={`小红书原图 ${asset.ordinal}`} /><figcaption>第 {asset.ordinal} 张 · {asset.width || '?'}×{asset.height || '?'} · {asset.extension || ''}</figcaption></figure>)}
-      </div>}
+      </div></>}
       {archive && <div className="xhs-archive-proof"><span>帖子 ID：{archive.post_id === archive.observed_post_id ? '已一致' : '不一致'}</span><span>正文：{archive.verification_status}</span><span>校验：{archive.manifest_sha256 ? '已生成清单哈希' : '待校验'}</span></div>}
-      {onArchive && archive?.archive_status !== 'COMPLETE' && <button className="xhs-extract-button" onClick={() => onArchive(archivePaused)} disabled={archivePending}>{archivePending ? <LoaderCircle className="spin" /> : <Save />}{archivePaused ? '完成登录或验证后继续补齐' : archive ? '继续补齐缺失内容' : '保存原图与正文'}</button>}
+      {onArchive && (archive?.archive_status !== 'COMPLETE' || needsParserUpgrade) && <button className="xhs-extract-button" onClick={() => onArchive(archivePaused)} disabled={archivePending}>{archivePending ? <LoaderCircle className="spin" /> : <Save />}{archivePaused ? '完成登录或验证后继续补齐' : needsParserUpgrade ? '按新版正文解析重新归档' : archive ? '继续补齐缺失内容' : '保存原图与正文'}</button>}
       {(extraction.screenshot_url || extraction.body || extraction.image_text || extraction.video_subtitle || extraction.video_speech) && <details className="xhs-extraction-details"><summary>查看旧提取证据 <ChevronDown /></summary>
         {extraction.screenshot_url && <details><summary>采集截图 <ChevronDown /></summary><img src={apiUrl(extraction.screenshot_url)} alt="小红书原帖采集截图" /></details>}
         {extraction.body && <details><summary>页面可见正文 <ChevronDown /></summary><pre>{extraction.body}</pre></details>}
         {extraction.image_text && <details><summary>图片文字（OCR） <ChevronDown /></summary><pre>{extraction.image_text}</pre></details>}
         {(extraction.video_subtitle || extraction.video_speech) && <details><summary>视频字幕 / 口播 <ChevronDown /></summary><pre>{[extraction.video_subtitle, extraction.video_speech].filter(Boolean).join('\n\n')}</pre></details>}
       </details>}
-      {archiveJob?.error_code && <div className="xhs-extraction-error"><AlertTriangle /><span>{archiveJob.progress.message || archiveJob.error_code}</span></div>}
+      {archiveJob?.error_code && archive?.archive_status !== 'COMPLETE' && <div className="xhs-extraction-error"><AlertTriangle /><span>{archiveJob.progress.message || archiveJob.error_code}</span></div>}
       <footer><span>OCR 与字幕只作为辅助证据，不会补写原始正文。</span></footer>
     </section>
   </details>
@@ -1304,13 +1345,63 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
   const [xhsExtractions, setXhsExtractions] = useState<Record<string, XiaohongshuExtraction>>({})
   const [extractingUrl, setExtractingUrl] = useState('')
   const [archivingId, setArchivingId] = useState('')
+  const [selectedXhs, setSelectedXhs] = useState<Record<string, { url: string; title: string; search_keyword: string }>>({})
+  const [archiveBatch, setArchiveBatch] = useState<XiaohongshuArchiveBatch | null>(null)
+  const [batchSubmitting, setBatchSubmitting] = useState(false)
   const dailyMonitor = useMemo(() => monitors.find(item => item.monitor_kind === 'ip_daily') || null, [monitors])
+
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(`xhs-archive-selection:${workspaceId}`) || '{}')
+      setSelectedXhs(saved && typeof saved === 'object' ? saved : {})
+    } catch { setSelectedXhs({}) }
+  }, [workspaceId])
+
+  useEffect(() => {
+    localStorage.setItem(`xhs-archive-selection:${workspaceId}`, JSON.stringify(selectedXhs))
+  }, [selectedXhs, workspaceId])
+
+  const toggleXhsSelection = (url: string, title: string, searchKeyword: string) => {
+    setSelectedXhs(current => {
+      const next = { ...current }
+      if (next[url]) delete next[url]
+      else next[url] = { url, title, search_keyword: searchKeyword }
+      return next
+    })
+  }
 
   const loadXhsExtractions = useCallback(async () => {
     const saved = await api<XiaohongshuExtraction[]>(`/api/topic-radar/xhs/extractions?workspace_id=${encodeURIComponent(workspaceId)}`)
-    setXhsExtractions(Object.fromEntries(saved.map(item => [item.url, item])))
+    setXhsExtractions(indexXhsExtractions(saved))
     return saved
   }, [workspaceId])
+
+  const submitArchiveBatch = async () => {
+    const items = Object.values(selectedXhs)
+    if (!items.length) return
+    setBatchSubmitting(true)
+    try {
+      const batch = await api<XiaohongshuArchiveBatch>('/api/topic-radar/xhs/archive-batches', {
+        ...jsonBody('POST', { workspace_id: workspaceId, items }), timeoutMs: 20000,
+      })
+      setArchiveBatch(batch)
+      setSelectedXhs({})
+      await loadXhsExtractions()
+      notify(`已把 ${items.length} 篇帖子加入串行归档队列`)
+    } catch (error) { notify((error as Error).message, 'error') } finally { setBatchSubmitting(false) }
+  }
+
+  useEffect(() => {
+    if (!archiveBatch || archiveBatch.status === 'COMPLETE') return
+    const timer = window.setInterval(async () => {
+      try {
+        const next = await api<XiaohongshuArchiveBatch>(`/api/topic-radar/xhs/archive-batches/${archiveBatch.id}?workspace_id=${encodeURIComponent(workspaceId)}`)
+        setArchiveBatch(next)
+        await loadXhsExtractions()
+      } catch { /* keep the last visible batch state */ }
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [archiveBatch, loadXhsExtractions, workspaceId])
 
   const loadDailyRuns = useCallback(async (monitorId: string) => {
     if (!monitorId) {
@@ -1343,7 +1434,7 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
         setMonitors(items)
         setBrowserStatus(collectorStatus)
         setDailyRuns(dailyHistory)
-        setXhsExtractions(Object.fromEntries(savedExtractions.map(item => [item.url, item])))
+        setXhsExtractions(indexXhsExtractions(savedExtractions))
       } catch (error) {
         if (!cancelled) notify((error as Error).message, 'error')
       }
@@ -1459,7 +1550,7 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
         search_keyword: searchKeyword,
         force,
       }))
-      setXhsExtractions(current => ({ ...current, [result.extraction.url]: result.extraction, [url]: result.extraction }))
+      setXhsExtractions(current => ({ ...current, [xhsExtractionKey(result.extraction.url || url)]: result.extraction }))
       if (result.extraction.status === 'success' || result.extraction.status === 'partial') {
         if (!quiet) notify('已读取页面可见内容；点击“保存原图与正文”进行严格归档')
       } else if (!quiet) {
@@ -1488,8 +1579,7 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
       if (response.extraction) {
         setXhsExtractions(current => ({
           ...current,
-          [response.extraction.url]: response.extraction,
-          [extraction.url]: response.extraction,
+          [xhsExtractionKey(response.extraction.url || extraction.url)]: response.extraction,
         }))
       }
       notify(response.job.progress?.message || (response.job.status === 'PAUSED' ? '请先在采集浏览器中完成登录或安全验证' : '已开始保存原图与正文'))
@@ -1515,8 +1605,7 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
       if (response.extraction) {
         setXhsExtractions(current => ({
           ...current,
-          [response.extraction.url]: response.extraction,
-          [url]: response.extraction,
+          [xhsExtractionKey(response.extraction.url || url)]: response.extraction,
         }))
       }
       notify(response.job.progress?.message || '已开始保存原图与正文')
@@ -1564,9 +1653,28 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
     || activeDailyRun
   const dailyRecommendations = runRecommendations(dailyRun)
   const dailyPlatforms = dailyRun?.summary?.platforms || []
+  const dailyVisibleSignals = Number(dailyRun?.summary?.visible_signal_count || 0)
+  const dailyCachedSignals = Number(dailyRun?.summary?.cached_signal_count || 0)
+  const dailyFreshnessLabel = activeDailyRun && dailyRun?.id !== activeDailyRun.id
+    ? '正在更新 · 先展示上一次可用结果'
+    : dailyRun?.completed_at
+      ? dailyVisibleSignals > 0
+        ? `更新于 ${formatDate(dailyRun.completed_at)} · 本轮实时读取 ${dailyVisibleSignals} 条平台帖子`
+        : dailyCachedSignals > 0
+          ? `更新于 ${formatDate(dailyRun.completed_at)} · 平台验证未完成，显示上次保存内容`
+          : `更新于 ${formatDate(dailyRun.completed_at)} · 本轮未读取到平台帖子`
+      : '正在整理双平台方向'
   const topicAngles = topicResult?.angles || topicResult?.recommendations || []
   const topicSources = topicResult?.sources || topicResult?.items || []
   const savedXhsExtractions = Object.values(xhsExtractions).sort((a, b) => String(b.extracted_at).localeCompare(String(a.extracted_at)))
+  const savedXhsWithExactBody = savedXhsExtractions.filter(item => Boolean(item.archive?.body_raw)).length
+  const savedXhsWithReadableBody = savedXhsExtractions.filter(item => Boolean(
+    item.archive?.body_raw || item.body || item.merged_copy,
+  )).length
+  const savedXhsPending = savedXhsExtractions.filter(item =>
+    ['queued', 'extracting', 'ready_to_archive'].includes(item.status)
+    || ['QUEUED', 'RUNNING'].includes(item.archive_job?.status || ''),
+  ).length
 
   return (
     <div className="radar-page">
@@ -1590,6 +1698,12 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
         </div>
       </section>
 
+      {(Object.keys(selectedXhs).length > 0 || archiveBatch) && <section className="xhs-batch-bar">
+        <div><strong>{Object.keys(selectedXhs).length > 0 ? `已选择 ${Object.keys(selectedXhs).length} 篇小红书帖子` : '批量归档进度'}</strong>
+          <small>{archiveBatch ? `等待 ${archiveBatch.counts.waiting} · 进行 ${archiveBatch.counts.running} · 完整 ${archiveBatch.counts.complete} · 部分 ${archiveBatch.counts.partial} · 暂停 ${archiveBatch.counts.paused} · 失败 ${archiveBatch.counts.failed + archiveBatch.counts.invalid}` : '选择会保存在本机；提交后按顺序逐篇处理。'}</small></div>
+        {Object.keys(selectedXhs).length > 0 && <div><button className="secondary-button" onClick={() => setSelectedXhs({})}>清空</button><button className="primary-button" onClick={submitArchiveBatch} disabled={batchSubmitting}>{batchSubmitting ? <LoaderCircle className="spin" /> : <Save />}{batchSubmitting ? '正在加入队列' : '归档选中项'}</button></div>}
+      </section>}
+
       <div className="radar-path-grid">
         <section className="radar-path-card radar-ip-card">
           <div className="radar-path-heading">
@@ -1605,13 +1719,13 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
           </div>
           {dailyMonitor?.last_error && <div className="radar-notice"><AlertTriangle /><span>{dailyMonitor.last_error}</span></div>}
           {dailyRun ? <div className="radar-daily-result">
-            <div className="radar-daily-result-heading"><div><strong>今天的 IP 方向</strong><small>{activeDailyRun && dailyRun.id !== activeDailyRun.id ? '正在更新 · 先展示上一次可用结果' : dailyRun.completed_at ? `更新于 ${formatDate(dailyRun.completed_at)} · 基于平台可见内容` : '正在整理双平台方向'}</small></div><span>{dailyRecommendations.length || 0} 个方向</span></div>
+            <div className="radar-daily-result-heading"><div><strong>今天的 IP 方向</strong><small>{dailyFreshnessLabel}</small></div><span>{dailyRecommendations.length || 0} 个方向</span></div>
             <div className="radar-daily-platforms">{(['xiaohongshu', 'douyin'] as const).map(platform => {
               const summary = dailyPlatforms.find(item => item.platform === platform)
               const count = Number(summary?.count || 0)
               return <div className={count > 0 ? 'ready' : ''} key={platform}><span className={`platform-dot ${platform === 'douyin' ? 'dy' : 'xhs'}`}>{platform === 'douyin' ? '抖' : '小'}</span><div><strong>{platform === 'douyin' ? '抖音' : '小红书'} {count} 条</strong><small>{summary?.source_mode === 'cached_visible_browser' ? '实时验证未完成，先显示上次保存的热门内容' : count > 0 ? '已按相关性和可见互动数排序' : summary?.message || '等待读取平台内容'}</small></div></div>
             })}</div>
-            <div className="radar-batch-extract"><span>{hasAutomaticExtraction ? <LoaderCircle className="spin" /> : <CheckCircle2 />}{hasAutomaticExtraction ? '正在处理小红书页面或归档任务' : '小红书原帖已准备好归档入口'}</span><small>“保存原图与正文”会直接进入严格归档，不需要等待旧的 OCR 提取完成。</small></div>
+            <div className="radar-batch-extract"><span>{hasAutomaticExtraction ? <LoaderCircle className="spin" /> : <CheckCircle2 />}{hasAutomaticExtraction ? '正在自动提取本轮全部小红书原帖正文' : '本轮小红书正文自动归档已处理'}</span><small>刷新后会逐篇串行保存原始正文和原图；未拿到正文的帖子会明确显示失败原因，不会把标题或摘要冒充原文。</small></div>
             {dailyRecommendations.length > 0 ? <div className="radar-recommendations">{dailyRecommendations.slice(0, 12).map((item, index) => {
               const title = recommendationTitle(item)
               const platformLinks = recommendationPlatformSearchLinks(item)
@@ -1619,20 +1733,21 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
               const pillar = typeof item === 'string' ? '' : item.pillar
               const searchQuery = typeof item === 'string' ? title : item.search_query || title
               const originalPost = recommendationOriginalPost(item)
-              const extraction = originalPost?.platform === 'xiaohongshu' ? xhsExtractions[originalPost.url] : undefined
+              const extraction = originalPost?.platform === 'xiaohongshu' ? findXhsExtraction(xhsExtractions, originalPost.url) : undefined
               return <article className="radar-recommendation" key={`${title}-${index}`}>
                 <div className="radar-recommendation-kicker"><b>{String(index + 1).padStart(2, '0')}</b><span>{persona || '今日推荐'}</span></div>
                 <strong>{title || '今日可看方向'}</strong>
                 {pillar && <small className="radar-recommendation-pillar"><b>IP 方向</b>{pillar}</small>}
                 <p><b>创作判断</b>{recommendationReason(item) || '结合真实内容与评论，把这个话题改写成贴近受众的内容。'}</p>
                 {originalPost && <a className="radar-original-post" href={originalPost.url} target="_blank" rel="noreferrer"><span className={`platform-dot ${originalPost.platform === 'douyin' ? 'dy' : 'xhs'}`}>{originalPost.platform === 'douyin' ? '抖' : '小'}</span><span><b>{originalPost.label}</b><small>{[radarMetricText(typeof item === 'string' ? undefined : item.visible_metrics), '查看真实原帖'].filter(Boolean).join(' · ')}</small></span><ExternalLink /></a>}
+                {originalPost?.platform === 'xiaohongshu' && <button className={`xhs-select-button ${selectedXhs[originalPost.url] ? 'selected' : ''}`} onClick={() => toggleXhsSelection(originalPost.url, title, searchQuery)}>{selectedXhs[originalPost.url] ? <CheckCircle2 /> : <Check />}{selectedXhs[originalPost.url] ? '已选中归档' : '选择归档'}</button>}
                 {originalPost?.platform === 'xiaohongshu' && !extraction && <button className="xhs-extract-button" onClick={() => archiveXhsUrl(originalPost.url, title, searchQuery)} disabled={archivingId === originalPost.url}>{archivingId === originalPost.url ? <LoaderCircle className="spin" /> : <Save />}{archivingId === originalPost.url ? '正在建立归档任务' : '保存原图与正文'}</button>}
                 {originalPost?.platform === 'xiaohongshu' && xhsNeedsRetry(extraction) && <button className="xhs-extract-button" onClick={() => extractXhsPost(originalPost.url, title, searchQuery, false, true)} disabled={extractingUrl === originalPost.url}>{extractingUrl === originalPost.url ? <LoaderCircle className="spin" /> : <RefreshCw />}{extractingUrl === originalPost.url ? '正在重试' : xhsRetryLabel(extraction)}</button>}
                 <XhsExtractionPanel extraction={extraction} onArchive={extraction ? resume => archiveXhsPost(extraction, resume) : undefined} archiving={archivingId === extraction?.id} />
                 <footer><button onClick={() => onCreateFromTopic({ topic: title || dailyMonitor?.query || '今天的 IP 热点', sourceUrls: recommendationSourceUrls(item, platformLinks), searchQuery, platformSearches: platformLinks })}><WandSparkles />用这个方向创作</button></footer>
               </article>
             })}</div> : <div className="radar-path-empty"><Search /><div><strong>还没有足够的平台内容</strong><p>先打开双平台浏览器并扫码登录，再点击“现在帮我找热点”。</p></div></div>}
-            {dailyRun.items.length > 0 && <details className="radar-visible-sources"><summary>查看本轮实际看到的 {dailyRun.items.length} 条内容 <ChevronDown /></summary><div className="radar-item-grid">{dailyRun.items.slice(0, 12).map(item => <RadarItemCard key={item.id} item={item} extraction={xhsExtractions[item.url]} extracting={extractingUrl === item.url} archiving={archivingId === xhsExtractions[item.url]?.id || archivingId === item.url} onExtract={(url, title) => extractXhsPost(url, title, dailyMonitor?.query || title, false, Boolean(xhsExtractions[item.url]))} onArchive={(extraction, resume) => archiveXhsPost(extraction, resume)} onArchiveUrl={(url, title) => archiveXhsUrl(url, title, dailyMonitor?.query || title)} />)}</div></details>}
+            {dailyRun.items.length > 0 && <details className="radar-visible-sources"><summary>查看本轮实际看到的 {dailyRun.items.length} 条内容 <ChevronDown /></summary><div className="radar-item-grid">{dailyRun.items.map(item => { const extraction = findXhsExtraction(xhsExtractions, item.url); return <RadarItemCard key={item.id} item={item} extraction={extraction} extracting={extractingUrl === item.url} archiving={archivingId === extraction?.id || archivingId === item.url} selected={Boolean(selectedXhs[item.url])} onToggleSelect={(url, title) => toggleXhsSelection(url, title, dailyMonitor?.query || title)} onExtract={(url, title) => extractXhsPost(url, title, dailyMonitor?.query || title, false, Boolean(extraction))} onArchive={(saved, resume) => archiveXhsPost(saved, resume)} onArchiveUrl={(url, title) => archiveXhsUrl(url, title, dailyMonitor?.query || title)} /> })}</div></details>}
           </div> : <div className="radar-path-empty"><Sparkles /><div><strong>先让它认识你的内容方向</strong><p>开启后会每天自动观察；不需要你每天想一个新的搜索词。</p></div></div>}
         </section>
 
@@ -1649,7 +1764,7 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
             </div>
             <div className="radar-topic-actions"><button className="secondary-button" onClick={searchTopic} disabled={searchingTopic || creatingFromTopic}>{searchingTopic ? <LoaderCircle className="spin" /> : <Search />}{searchingTopic ? '正在搜索' : '先搜主题'}</button><button className="primary-button" onClick={createFromTopicSearch} disabled={searchingTopic || creatingFromTopic}>{creatingFromTopic ? <LoaderCircle className="spin" /> : <WandSparkles />}{creatingFromTopic ? '正在开始创作' : '搜索后开始创作'}</button></div>
           </div>
-          <div className="radar-full-copy-guide"><FileText /><div><strong>先读取页面，再保存原图与正文</strong><p>只有帖子 ID、原始正文、全部图片字节和校验清单都通过时，才会显示“完整归档”。</p></div></div>
+          <div className="radar-full-copy-guide"><FileText /><div><strong>搜索后自动提取全部小红书原帖正文</strong><p>系统会把本轮帖子逐篇加入串行归档队列；只有帖子 ID、原始正文、全部图片字节和校验清单都通过时，才会显示“完整归档”。</p></div></div>
           {topicResult && <div className="radar-topic-result">
             <div className="radar-daily-result-heading"><div><strong>“{topicResult.topic || topicQuery}” 的可讲方向</strong><small>{topicResult.visible_source_count ? `实际读取 ${topicResult.visible_source_count} 条平台内容` : topicSources.length ? `已用 ${topicSources.length} 条平台索引辅助判断` : '等待平台内容'}</small></div><span>{topicAngles.length} 个主题</span></div>
             {topicAngles.length > 0 ? <div className="topic-angle-list">{topicAngles.slice(0, 12).map((angle, index) => {
@@ -1657,15 +1772,16 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
               return <button key={`${title}-${index}`} className={selectedAngle === title ? 'selected' : ''} onClick={() => setSelectedAngle(title)}><span>{selectedAngle === title ? <CheckCircle2 /> : index + 1}</span><div><strong>{title || '可讲内容方向'}</strong><p>{recommendationReason(angle) || '选中后会把这个角度和搜索资料一起带进创作。'}</p></div></button>
             })}</div> : <p className="radar-result-copy">搜索资料已准备好。点击“搜索后开始创作”，让工作台把主题写成可发布内容。</p>}
             {topicResult.warning && <div className="radar-notice"><AlertTriangle /><span>{topicResult.warning}</span></div>}
-            {topicSources.length > 0 && <details className="radar-visible-sources" open><summary>查看实际找到的 {topicSources.length} 条平台内容 <ChevronDown /></summary><div className="radar-topic-source-grid">{topicSources.slice(0, 16).map((source, index) => {
+            {topicSources.length > 0 && <details className="radar-visible-sources" open><summary>查看实际找到的 {topicSources.length} 条平台内容 <ChevronDown /></summary><div className="radar-topic-source-grid">{topicSources.map((source, index) => {
               const isXhs = source.metadata?.platform === 'xiaohongshu'
-              const extraction = isXhs ? xhsExtractions[source.url] || source.metadata?.xhs_extraction : undefined
+              const extraction = isXhs ? findXhsExtraction(xhsExtractions, source.url) || source.metadata?.xhs_extraction : undefined
               return <article key={`${source.url}-${index}`} className="radar-topic-source">
                 <span>{isXhs ? '小红书' : source.metadata?.platform === 'douyin' ? '抖音' : '平台原文'}</span>
                 <strong>{source.title}</strong>
                 <small className="radar-summary-label">搜索页摘要</small>
                 <p>{source.excerpt}</p>
-                <footer><small>{[source.metadata?.author, radarMetricText(source.metadata?.metrics)].filter(Boolean).join(' · ')}</small><a href={source.url} target="_blank" rel="noreferrer">打开原文 <ExternalLink /></a></footer>
+                <footer><small>{[source.metadata?.author, radarMetricText(source.metadata?.metrics)].filter(Boolean).join(' · ')}</small><a className="radar-inline-original" href={source.url} target="_blank" rel="noreferrer">查看原文 <ExternalLink /></a></footer>
+                {isXhs && <button className={`xhs-select-button ${selectedXhs[source.url] ? 'selected' : ''}`} onClick={() => toggleXhsSelection(source.url, source.title, topicResult.topic || topicQuery)}>{selectedXhs[source.url] ? <CheckCircle2 /> : <Check />}{selectedXhs[source.url] ? '已选中归档' : '选择归档'}</button>}
                 {isXhs && !extraction && <button className="xhs-extract-button" onClick={() => archiveXhsUrl(source.url, source.title, topicResult.topic || topicQuery)} disabled={archivingId === source.url}>{archivingId === source.url ? <LoaderCircle className="spin" /> : <Save />}{archivingId === source.url ? '正在建立归档任务' : '保存原图与正文'}</button>}
                 {isXhs && xhsNeedsRetry(extraction) && <button className="xhs-extract-button" onClick={() => extractXhsPost(source.url, source.title, topicResult.topic || topicQuery, false, true)} disabled={extractingUrl === source.url}>{extractingUrl === source.url ? <LoaderCircle className="spin" /> : <RefreshCw />}{extractingUrl === source.url ? '正在重试' : xhsRetryLabel(extraction)}</button>}
                 <XhsExtractionPanel extraction={extraction} onArchive={extraction ? resume => archiveXhsPost(extraction, resume) : undefined} archiving={archivingId === extraction?.id} />
@@ -1676,8 +1792,8 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
       </div>
 
       {savedXhsExtractions.length > 0 && <details className="xhs-extraction-library xhs-extraction-library-wide">
-        <summary><span>小红书页面与归档库（{savedXhsExtractions.length}）</span><small>完整、部分和失败状态分别显示</small><ChevronDown /></summary>
-        <div>{savedXhsExtractions.slice(0, 12).map(extraction => <article key={extraction.id}>
+        <summary><span>小红书页面与归档库（共 {savedXhsExtractions.length} 篇 · 可查看正文 {savedXhsWithReadableBody} 篇 · 逐字归档 {savedXhsWithExactBody} 篇{savedXhsPending ? ` · 处理中 ${savedXhsPending} 篇` : ''}）</span><small>旧版页面正文与新版逐字归档分开标记；失败项保留原因</small><ChevronDown /></summary>
+        <div>{savedXhsExtractions.map(extraction => <article key={extraction.id}>
           <header><div><span className="platform-dot xhs">小</span><strong>{extraction.title || '小红书原帖'}</strong></div><a href={extraction.url} target="_blank" rel="noreferrer">平台原帖 <ExternalLink /></a></header>
           {xhsNeedsRetry(extraction) && <button className="xhs-extract-button" onClick={() => extractXhsPost(extraction.url, extraction.title, extraction.search_keyword, false, true)} disabled={extractingUrl === extraction.url}>{extractingUrl === extraction.url ? <LoaderCircle className="spin" /> : <RefreshCw />}重新尝试</button>}
           <XhsExtractionPanel extraction={extraction} onArchive={resume => archiveXhsPost(extraction, resume)} archiving={archivingId === extraction.id} />
@@ -1688,11 +1804,13 @@ function RadarPage({ workspaceId, onCreateFromTopic, onTaskCreated, notify }: {
   )
 }
 
-function RadarItemCard({ item, extraction, extracting, archiving, onExtract, onArchive, onArchiveUrl }: {
+function RadarItemCard({ item, extraction, extracting, archiving, selected, onToggleSelect, onExtract, onArchive, onArchiveUrl }: {
   item: TopicRadarItem
   extraction?: XiaohongshuExtraction
   extracting: boolean
   archiving: boolean
+  selected: boolean
+  onToggleSelect: (url: string, title: string) => void
   onExtract: (url: string, title: string) => void
   onArchive: (extraction: XiaohongshuExtraction, resumeAfterUserAction?: boolean) => void
   onArchiveUrl: (url: string, title: string) => void
@@ -1707,6 +1825,8 @@ function RadarItemCard({ item, extraction, extracting, archiving, onExtract, onA
     <h3>{item.title}</h3>
     {item.excerpt && <><small className="radar-summary-label">搜索页摘要</small><p>{item.excerpt}</p></>}
     <footer><span>{item.author || '平台内容'}{item.published_at ? ` · ${formatDate(item.published_at)}` : ''}</span>{metricEntries.length > 0 && <small>{metricEntries.slice(0, 3).map(([key, value]) => `${key === 'likes' ? '赞' : key === 'comments' ? '评' : key === 'shares' ? '转' : key === 'plays' ? '播' : key === 'visible_engagement' ? '可见热度' : key}${value}`).join(' · ')}</small>}{item.url && <a href={item.url} target="_blank" rel="noreferrer" aria-label="打开内容"><ExternalLink /></a>}</footer>
+    {item.url && <a className="radar-inline-original" href={item.url} target="_blank" rel="noreferrer">查看原文 <ExternalLink /></a>}
+    {item.platform === 'xiaohongshu' && item.url && <button className={`xhs-select-button ${selected ? 'selected' : ''}`} onClick={() => onToggleSelect(item.url, item.title)}>{selected ? <CheckCircle2 /> : <Check />}{selected ? '已选中归档' : '选择归档'}</button>}
     {item.platform === 'xiaohongshu' && item.url && !extraction && <button className="xhs-extract-button" onClick={() => onArchiveUrl(item.url, item.title)} disabled={archiving}>{archiving ? <LoaderCircle className="spin" /> : <Save />}{archiving ? '正在建立归档任务' : '保存原图与正文'}</button>}
     {item.platform === 'xiaohongshu' && item.url && xhsNeedsRetry(extraction) && <button className="xhs-extract-button" onClick={() => onExtract(item.url, item.title)} disabled={extracting}>{extracting ? <LoaderCircle className="spin" /> : <RefreshCw />}{extracting ? '正在重试' : xhsRetryLabel(extraction)}</button>}
     <XhsExtractionPanel extraction={extraction} onArchive={extraction ? resume => onArchive(extraction, resume) : undefined} archiving={archiving} />

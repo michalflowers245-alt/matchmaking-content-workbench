@@ -78,6 +78,7 @@ from .schemas import (
     TopicDiscoveryRequest,
     XiaohongshuExtractionRequest,
     XiaohongshuArchiveRequest,
+    XiaohongshuArchiveBatchRequest,
     WorkflowUpdate,
     WorkspaceCreate,
     WorkspaceUpdate,
@@ -1547,6 +1548,33 @@ def get_xiaohongshu_archive_job(job_id: str, workspace_id: str) -> dict[str, Any
         raise HTTPException(404, "归档任务不存在")
     extraction = xhs_extraction_service.get_by_id(workspace_id, str(job["extraction_id"]))
     return {"job": job, "extraction": extraction}
+
+
+@app.post("/api/topic-radar/xhs/archive-batches", status_code=202)
+def create_xiaohongshu_archive_batch(payload: XiaohongshuArchiveBatchRequest) -> dict[str, Any]:
+    require_workspace(payload.workspace_id)
+    extraction_ids: list[str] = []
+    for item in payload.items:
+        extraction = xhs_extraction_service.ensure_archive_record(
+            payload.workspace_id,
+            str(item.url),
+            search_keyword=item.search_keyword,
+            title_hint=item.title,
+        )
+        extraction_ids.append(str(extraction["id"]))
+    try:
+        return xhs_archive_service.create_batch(payload.workspace_id, extraction_ids)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.get("/api/topic-radar/xhs/archive-batches/{batch_id}")
+def get_xiaohongshu_archive_batch(batch_id: str, workspace_id: str) -> dict[str, Any]:
+    require_workspace(workspace_id)
+    batch = xhs_archive_service.get_batch(workspace_id, batch_id)
+    if not batch:
+        raise HTTPException(404, "批量归档任务不存在")
+    return batch
 
 
 @app.get("/api/topic-radar/xhs/archives/{archive_id}/assets/{asset_id}")

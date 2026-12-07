@@ -115,7 +115,7 @@ def _query_terms(query: str) -> list[str]:
     return [term.lower() for term in re.split(r"[\s,，、/|]+", _text(query, 180)) if len(term.strip()) >= 2]
 
 
-def _relevance_score(item: dict[str, Any], query: str) -> int:
+def _relevance_score(item: dict[str, Any], query: str, *, minimum_hits: int | None = None) -> int:
     terms = _query_terms(query)
     if not terms:
         return 0
@@ -124,7 +124,8 @@ def _relevance_score(item: dict[str, Any], query: str) -> int:
     # Daily searches deliberately contain several concrete terms. Requiring
     # two prevents accidental matches such as “相亲相爱” from winning merely
     # because an unrelated video has a large like count.
-    if len(terms) >= 2 and hits < 2:
+    required_hits = minimum_hits if minimum_hits is not None else (2 if len(terms) >= 2 else 1)
+    if hits < min(max(required_hits, 1), len(terms)):
         return -1
     return hits
 
@@ -441,6 +442,7 @@ class TopicRadarService:
 
     def _platform_sources(
         self, workspace_id: str, platform: str, query: str, limit: int,
+        *, minimum_relevance_hits: int | None = None,
     ) -> tuple[list[dict[str, Any]], dict[str, Any], str | None]:
         try:
             # Read a wider candidate pool first, then keep the most relevant
@@ -448,7 +450,7 @@ class TopicRadarService:
             raw_rows = self.browser.search(platform, query, min(max(limit * 3, limit), 24))
             rows: list[dict[str, Any]] = []
             for row in raw_rows:
-                relevance = _relevance_score(row, query)
+                relevance = _relevance_score(row, query, minimum_hits=minimum_relevance_hits)
                 if relevance < 0:
                     continue
                 raw = dict(row.get("raw") or {})
@@ -502,7 +504,10 @@ class TopicRadarService:
         except Exception:
             browser_is_running = False
         if browser_is_running or browser_code in {"login_required", "verification_required", "no_visible_results", "no_valid_results"}:
-            cached = self._cached_platform_sources(workspace_id, platform, query, limit)
+            cached = self._cached_platform_sources(
+                workspace_id, platform, query, limit,
+                minimum_relevance_hits=minimum_relevance_hits,
+            )
             if cached:
                 return cached, {
                     "platform": platform, "status": "success", "count": len(cached),
@@ -531,6 +536,7 @@ class TopicRadarService:
 
     def _cached_platform_sources(
         self, workspace_id: str, platform: str, query: str, limit: int,
+        *, minimum_relevance_hits: int | None = None,
     ) -> list[dict[str, Any]]:
         """Reuse prior visible cards when the platform temporarily requires verification."""
         rows = self.db.all(
@@ -556,7 +562,7 @@ class TopicRadarService:
                 "metrics": json_loads(row.get("metrics_json"), {}) or {},
                 "raw": json_loads(row.get("raw_json"), {}) or {},
             }
-            relevance = _relevance_score(candidate, query)
+            relevance = _relevance_score(candidate, query, minimum_hits=minimum_relevance_hits)
             if relevance < 0:
                 continue
             seen.add(source_key)
@@ -681,6 +687,11 @@ class TopicRadarService:
                 "evidence_platform": source.get("platform"),
                 "visible_metrics": source.get("metrics") or {},
             })
+        # When actual platform posts exist, every visible angle must stay tied
+        # to one of those posts.  Search-page links are navigation aids, not
+        # evidence for a made-up recommendation.
+        if angles:
+            return angles[:12]
         fallback_angles = [
             (f"为什么大家开始重新讨论「{topic}」？", "从平台高频表达里找共同焦虑，再给出你的判断。"),
             (f"关于「{topic}」，最容易被忽略的 3 个细节", "把抽象话题变成三个可观察、可验证的真实细节。"),
@@ -725,8 +736,14 @@ class TopicRadarService:
             platform_errors: list[str] = []
             direction_index = 0 if platform == "xiaohongshu" else min(1, len(directions) - 1)
             for direction in directions[direction_index:direction_index + 1]:
+                # The daily page promises a usable source library, not merely
+                # several angles derived from two or three cards.  Read a wider
+                # Xiaohongshu result set in the same single browser search so
+                # the subsequent serial archive queue can fetch every body.
+                wanted = 12 if platform == "xiaohongshu" else 8
                 rows, summary, error = self._platform_sources(
-                    monitor["workspace_id"], platform, str(direction["search_query"]), 6,
+                    monitor["workspace_id"], platform, str(direction["search_query"]), wanted,
+                    minimum_relevance_hits=1,
                 )
                 collected.extend(rows)
                 platform_count += len(rows)
@@ -806,7 +823,7 @@ class TopicRadarService:
                 if index < len(by_platform[platform]):
                     balanced_signals.append(by_platform[platform][index])
 
-        for signal in balanced_signals[:10]:
+        for signal in balanced_signals[:12]:
             source_title = _text(signal.get("title"), 100)
             if not source_title:
                 continue
@@ -844,6 +861,10 @@ class TopicRadarService:
                 "evidence_platform": platform,
                 "visible_metrics": signal.get("metrics") or {},
             })
+        # Only use profile-only prompts when the platform returned no usable
+        # post at all.  This prevents cards with a title but no matching body.
+        if recommendations:
+            return recommendations[:12]
         for direction in directions[:3]:
             query = _text(direction.get("search_query"), 180)
             title = _text(direction.get("title"), 160)

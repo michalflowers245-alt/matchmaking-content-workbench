@@ -509,6 +509,9 @@ CREATE TABLE IF NOT EXISTS xhs_archive_versions (
   body_normalized TEXT,
   body_source TEXT NOT NULL,
   body_evidence_json TEXT NOT NULL DEFAULT '{}',
+  body_rich_json TEXT NOT NULL DEFAULT '[]',
+  body_sha256 TEXT,
+  parser_version TEXT NOT NULL DEFAULT '',
   archive_status TEXT NOT NULL DEFAULT 'PARTIAL',
   verification_status TEXT NOT NULL DEFAULT 'UNVERIFIED',
   content_sha256 TEXT,
@@ -615,6 +618,34 @@ CREATE TABLE IF NOT EXISTS xhs_browser_pause (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS xhs_archive_batches (
+  id TEXT PRIMARY KEY,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  status TEXT NOT NULL DEFAULT 'SELECTED',
+  selected_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS xhs_archive_batch_items (
+  id TEXT PRIMARY KEY,
+  batch_id TEXT NOT NULL REFERENCES xhs_archive_batches(id) ON DELETE CASCADE,
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  extraction_id TEXT NOT NULL,
+  ordinal INTEGER NOT NULL CHECK(ordinal>=1),
+  status TEXT NOT NULL DEFAULT 'SELECTED',
+  job_id TEXT,
+  error_code TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(batch_id, extraction_id),
+  UNIQUE(batch_id, ordinal),
+  FOREIGN KEY(workspace_id,extraction_id) REFERENCES xhs_post_extractions(workspace_id,id)
+);
+
+CREATE INDEX IF NOT EXISTS ix_xhs_archive_batch_items_batch
+  ON xhs_archive_batch_items(batch_id,ordinal);
+
 CREATE TABLE IF NOT EXISTS publish_jobs (
   id TEXT PRIMARY KEY,
   workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
@@ -698,6 +729,12 @@ class Database:
             self._ensure_column(connection, "xhs_post_extractions", "latest_archive_id", "TEXT")
             self._ensure_column(connection, "xhs_post_extractions", "expected_asset_count", "INTEGER")
             self._ensure_column(connection, "xhs_post_extractions", "saved_asset_count", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(connection, "xhs_post_extractions", "body_rich_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(connection, "xhs_post_extractions", "body_sha256", "TEXT")
+            self._ensure_column(connection, "xhs_post_extractions", "parser_version", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(connection, "xhs_archive_versions", "body_rich_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(connection, "xhs_archive_versions", "body_sha256", "TEXT")
+            self._ensure_column(connection, "xhs_archive_versions", "parser_version", "TEXT NOT NULL DEFAULT ''")
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS idx_topic_monitors_workspace_kind "
                 "ON topic_monitors(workspace_id, monitor_kind, updated_at DESC)"
@@ -708,7 +745,7 @@ class Database:
             )
             connection.execute("UPDATE workflows SET max_revisions=0 WHERE max_revisions>0")
             connection.execute(
-                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '8')"
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES('schema_version', '9')"
             )
         self.seed_global_profiles()
         self.ensure_default_workspace()

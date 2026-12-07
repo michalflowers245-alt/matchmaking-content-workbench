@@ -9,18 +9,20 @@ workbench's bundled virtual environment.
 from __future__ import annotations
 
 import hashlib
+import base64
 import json
 import os
 import sqlite3
 import sys
 import time
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "matchmaking-workbench-readonly"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 MAX_LIMIT = 100
 MAX_TEXT = 2000
 RATE_WINDOW_SECONDS = 60.0
@@ -62,6 +64,49 @@ def clamp_limit(value: Any, default: int = 20) -> int:
 def clean_text(value: Any, limit: int = MAX_TEXT) -> str:
     text = str(value or "").replace("\x00", "").strip()
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _encode_cursor(value: dict[str, Any]) -> str:
+    payload = json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(value: Any) -> dict[str, Any]:
+    if not value:
+        return {}
+    try:
+        raw = str(value)
+        raw += "=" * (-len(raw) % 4)
+        decoded = json.loads(base64.urlsafe_b64decode(raw.encode("ascii")).decode("utf-8"))
+        return decoded if isinstance(decoded, dict) else {}
+    except Exception as exc:
+        raise ValueError("cursor 无效或已损坏") from exc
+
+
+def _grapheme_clusters(text: str) -> list[str]:
+    """Small dependency-free grapheme splitter covering combining and emoji joins."""
+    clusters: list[str] = []
+    current = ""
+    regional_count = 0
+    for char in text:
+        code = ord(char)
+        extend = bool(unicodedata.combining(char)) or 0xFE00 <= code <= 0xFE0F or 0x1F3FB <= code <= 0x1F3FF
+        regional = 0x1F1E6 <= code <= 0x1F1FF
+        if not current:
+            current = char
+            regional_count = 1 if regional else 0
+        elif extend or current.endswith("\u200d") or char == "\u200d":
+            current += char
+        elif regional and regional_count == 1:
+            current += char
+            regional_count = 0
+        else:
+            clusters.append(current)
+            current = char
+            regional_count = 1 if regional else 0
+    if current:
+        clusters.append(current)
+    return clusters
 
 
 def redact(value: Any) -> Any:
@@ -289,42 +334,64 @@ class ReadOnlyStore:
         workspace_id = self._require_workspace(args)
         limit = clamp_limit(args.get("limit"), 20)
         platform = str(args.get("platform") or "").strip()
+        cursor = _decode_cursor(args.get("cursor"))
         where = "workspace_id=?"
         params: list[Any] = [workspace_id]
         if platform:
             where += " AND platform=?"
             params.append(platform)
-        params.append(limit)
+        if cursor:
+            stamp, item_id = str(cursor.get("discovered_at") or ""), str(cursor.get("id") or "")
+            if not stamp or not item_id:
+                raise ValueError("cursor 缺少快照位置")
+            where += " AND (discovered_at<? OR (discovered_at=? AND id<?))"
+            params.extend([stamp, stamp, item_id])
+        params.append(limit + 1)
         with self._connect() as db:
             rows = db.execute(
                 f"""SELECT id,monitor_id,run_id,platform,source_mode,source_key,title,url,
                            excerpt,author,published_at,metrics_json,is_new,discovered_at
                     FROM topic_monitor_items WHERE {where}
-                    ORDER BY discovered_at DESC LIMIT ?""",
+                    ORDER BY discovered_at DESC,id DESC LIMIT ?""",
                 params,
             ).fetchall()
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
         items = []
-        for row in rows:
+        for row in page_rows:
             item = dict(row)
             item["excerpt"] = clean_text(item.get("excerpt"))
             item["metrics"] = redact(parse_json(item.pop("metrics_json"), {}))
             items.append(item)
-        return {"items": items, "read_only": True}
+        return {"items": items, "next_cursor": _encode_cursor({"discovered_at": page_rows[-1]["discovered_at"], "id": page_rows[-1]["id"]}) if has_more and page_rows else None, "read_only": True}
 
     def tool_list_social_extractions(self, args: dict[str, Any]) -> dict[str, Any]:
         workspace_id = self._require_workspace(args)
         limit = clamp_limit(args.get("limit"), 20)
         include_body = bool(args.get("include_body", False))
+        cursor = _decode_cursor(args.get("cursor"))
+        where_cursor = ""
+        params: list[Any] = [workspace_id]
+        if cursor:
+            stamp, extraction_id = str(cursor.get("extracted_at") or ""), str(cursor.get("id") or "")
+            if not stamp or not extraction_id:
+                raise ValueError("cursor 缺少快照位置")
+            where_cursor = " AND (extracted_at<? OR (extracted_at=? AND id<?))"
+            params.extend([stamp, stamp, extraction_id])
+        params.append(limit + 1)
         with self._connect() as db:
             rows = db.execute(
-                """SELECT url,post_key,search_keyword,title,author,published_at,body,image_text,
+                f"""SELECT id,url,post_key,search_keyword,title,author,published_at,body,image_text,
                           video_subtitle,video_speech,merged_copy,tags_json,metrics_json,status,
                           completeness,ocr_status,asr_status,failure_stage,error_message,extracted_at,updated_at
-                   FROM xhs_post_extractions WHERE workspace_id=? ORDER BY extracted_at DESC LIMIT ?""",
-                (workspace_id, limit),
+                   FROM xhs_post_extractions WHERE workspace_id=?{where_cursor}
+                   ORDER BY extracted_at DESC,id DESC LIMIT ?""",
+                params,
             ).fetchall()
+        has_more = len(rows) > limit
+        page_rows = rows[:limit]
         items = []
-        for row in rows:
+        for row in page_rows:
             item = dict(row)
             for key in ("body", "image_text", "video_subtitle", "video_speech", "merged_copy"):
                 value = item.pop(key, "")
@@ -333,25 +400,37 @@ class ReadOnlyStore:
             item["tags"] = parse_json(item.pop("tags_json"), [])
             item["metrics"] = redact(parse_json(item.pop("metrics_json"), {}))
             items.append(item)
-        return {"items": items, "include_body": include_body, "read_only": True}
+        return {"items": items, "include_body": include_body, "next_cursor": _encode_cursor({"extracted_at": page_rows[-1]["extracted_at"], "id": page_rows[-1]["id"]}) if has_more and page_rows else None, "read_only": True}
 
     def tool_list_verified_xhs_archives(self, args: dict[str, Any]) -> dict[str, Any]:
         """Expose verified archive evidence without files, credentials or local paths."""
         workspace_id = self._require_workspace(args)
         limit = clamp_limit(args.get("limit"), 20)
         include_body = bool(args.get("include_body", False))
+        cursor = _decode_cursor(args.get("cursor"))
+        where_cursor = ""
+        params: list[Any] = [workspace_id]
+        if cursor:
+            captured_at = str(cursor.get("captured_at") or "")
+            archive_id = str(cursor.get("id") or "")
+            if not captured_at or not archive_id:
+                raise ValueError("cursor 缺少快照位置")
+            where_cursor = " AND (v.captured_at<? OR (v.captured_at=? AND v.id<?))"
+            params.extend([captured_at, captured_at, archive_id])
+        params.append(limit + 1)
         with self._connect() as db:
             try:
                 rows = db.execute(
-                    """SELECT v.id,v.extraction_id,v.post_id,v.observed_post_id,v.body_raw,
+                    f"""SELECT v.id,v.extraction_id,v.post_id,v.observed_post_id,v.body_raw,
                               v.body_normalized,v.body_source,v.archive_status,v.verification_status,
                               v.content_sha256,v.manifest_sha256,v.captured_at,v.collector_version,
                               e.url,e.title,e.author,e.expected_asset_count,e.saved_asset_count
                        FROM xhs_archive_versions v
                        JOIN xhs_post_extractions e
                          ON e.workspace_id=v.workspace_id AND e.id=v.extraction_id
-                       WHERE v.workspace_id=? ORDER BY v.captured_at DESC LIMIT ?""",
-                    (workspace_id, limit),
+                       WHERE v.workspace_id=?{where_cursor}
+                       ORDER BY v.captured_at DESC,v.id DESC LIMIT ?""",
+                    params,
                 ).fetchall()
             except sqlite3.OperationalError:
                 return {
@@ -361,14 +440,18 @@ class ReadOnlyStore:
                     "message": "当前数据库尚未执行小红书归档 V2 迁移",
                     "read_only": True,
                 }
+            has_more = len(rows) > limit
+            page_rows = rows[:limit]
             items = []
-            for row in rows:
+            for row in page_rows:
                 item = dict(row)
                 raw = item.pop("body_raw", "")
                 normalized = item.pop("body_normalized", "")
                 if include_body:
-                    item["body_raw"] = clean_text(raw, MAX_TEXT)
-                    item["body_normalized"] = clean_text(normalized, MAX_TEXT)
+                    item["body_preview"] = str(raw or "")[:MAX_TEXT]
+                    item["body_preview_truncated"] = len(str(raw or "")) > MAX_TEXT
+                item["body_sha256"] = hashlib.sha256(str(raw or "").encode("utf-8")).hexdigest()
+                item["body_char_count"] = len(str(raw or ""))
                 assets = db.execute(
                     """SELECT role,ordinal,mime_detected,extension,width,height,duration_ms,
                               byte_size,sha256,status,error_code
@@ -382,6 +465,71 @@ class ReadOnlyStore:
             "items": items,
             "include_body": include_body,
             "supported": True,
+            "next_cursor": _encode_cursor({"captured_at": page_rows[-1]["captured_at"], "id": page_rows[-1]["id"]}) if has_more and page_rows else None,
+            "read_only": True,
+        }
+
+    def tool_read_xhs_archive_body(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Read immutable archive text losslessly in stable grapheme-safe pages."""
+        workspace_id = self._require_workspace(args)
+        archive_id = str(args.get("archive_id") or "").strip()
+        field = str(args.get("field") or "raw").strip().lower()
+        if not archive_id:
+            raise ValueError("archive_id 不能为空")
+        if field not in {"raw", "normalized"}:
+            raise ValueError("field 只能是 raw 或 normalized")
+        max_chars = max(1, min(int(args.get("max_chars") or 4000), 20000))
+        column = "body_raw" if field == "raw" else "body_normalized"
+        with self._connect() as db:
+            row = db.execute(
+                f"SELECT id,{column} AS body,captured_at,collector_version FROM xhs_archive_versions WHERE workspace_id=? AND id=?",
+                (workspace_id, archive_id),
+            ).fetchone()
+        if not row:
+            raise ValueError("归档不存在或不属于当前工作区")
+        body = str(row["body"] or "")
+        body_sha256 = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        clusters = _grapheme_clusters(body)
+        cursor = _decode_cursor(args.get("cursor"))
+        start = 0
+        if cursor:
+            if cursor.get("archive_id") != archive_id or cursor.get("field") != field or cursor.get("sha256") != body_sha256:
+                raise ValueError("cursor 对应的正文快照已变化")
+            start = int(cursor.get("grapheme_index") or 0)
+        if start < 0 or start > len(clusters):
+            raise ValueError("cursor 超出正文范围")
+        end = start
+        returned_chars = 0
+        while end < len(clusters):
+            cluster_len = len(clusters[end])
+            if end > start and returned_chars + cluster_len > max_chars:
+                break
+            returned_chars += cluster_len
+            end += 1
+            if returned_chars >= max_chars:
+                break
+        chunk = "".join(clusters[start:end])
+        next_cursor = None
+        if end < len(clusters):
+            next_cursor = _encode_cursor({
+                "archive_id": archive_id,
+                "field": field,
+                "sha256": body_sha256,
+                "grapheme_index": end,
+            })
+        return {
+            "archive_id": archive_id,
+            "field": field,
+            "text_chunk": chunk,
+            "offset_unit": "grapheme_cluster",
+            "start_grapheme": start,
+            "returned_graphemes": end - start,
+            "returned_chars": len(chunk),
+            "total_graphemes": len(clusters),
+            "total_chars": len(body),
+            "body_sha256": body_sha256,
+            "snapshot_version": f"{row['captured_at']}:{row['collector_version']}",
+            "next_cursor": next_cursor,
             "read_only": True,
         }
 
@@ -449,17 +597,22 @@ TOOLS = [
     {
         "name": "list_radar_items",
         "description": "读取内容雷达已经保存的热点和竞品条目，可按平台筛选。",
-        "inputSchema": {"type": "object", "properties": {"workspace_id": {"type": "string"}, "platform": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}}, "required": ["workspace_id"]},
+        "inputSchema": {"type": "object", "properties": {"workspace_id": {"type": "string"}, "platform": {"type": "string"}, "cursor": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}}, "required": ["workspace_id"]},
     },
     {
         "name": "list_social_extractions",
         "description": "读取已保存的小红书正文提取状态和互动数据；include_body=true 才返回正文。",
-        "inputSchema": {"type": "object", "properties": {"workspace_id": {"type": "string"}, "include_body": {"type": "boolean"}, "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}}, "required": ["workspace_id"]},
+        "inputSchema": {"type": "object", "properties": {"workspace_id": {"type": "string"}, "include_body": {"type": "boolean"}, "cursor": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}}, "required": ["workspace_id"]},
     },
     {
         "name": "list_verified_xhs_archives",
-        "description": "读取已经严格归档的小红书正文、图片顺序、哈希和完整性证据；include_body=true 才返回正文。",
-        "inputSchema": {"type": "object", "properties": {"workspace_id": {"type": "string"}, "include_body": {"type": "boolean"}, "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}}, "required": ["workspace_id"]},
+        "description": "分页读取严格归档的小红书证据和正文预览。完整原文请调用 read_xhs_archive_body。",
+        "inputSchema": {"type": "object", "properties": {"workspace_id": {"type": "string"}, "include_body": {"type": "boolean"}, "cursor": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}}, "required": ["workspace_id"]},
+    },
+    {
+        "name": "read_xhs_archive_body",
+        "description": "按不可变快照分页读取小红书原始正文或标准化正文；不清洗、不截断、不拆分 emoji 组合字符。",
+        "inputSchema": {"type": "object", "properties": {"workspace_id": {"type": "string"}, "archive_id": {"type": "string"}, "field": {"type": "string", "enum": ["raw", "normalized"]}, "cursor": {"type": "string"}, "max_chars": {"type": "integer", "minimum": 1, "maximum": 20000}}, "required": ["workspace_id", "archive_id"]},
     },
     {
         "name": "list_performance",

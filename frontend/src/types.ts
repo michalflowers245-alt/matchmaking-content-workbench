@@ -129,6 +129,18 @@ export type XiaohongshuArchiveAsset = {
   download_url?: string
 }
 
+export type XiaohongshuRichToken = {
+  type: 'text' | 'break' | 'inline_image' | 'unresolved' | string
+  text?: string
+  alt?: string
+  label?: string
+  kind?: string
+  asset_role?: string
+  asset_ordinal?: number
+  width?: number | null
+  height?: number | null
+}
+
 export type XiaohongshuArchive = {
   id: string
   extraction_id: string
@@ -142,7 +154,19 @@ export type XiaohongshuArchive = {
   content_sha256?: string | null
   manifest_sha256?: string | null
   captured_at: string
+  body_sha256?: string | null
+  body_evidence?: Record<string, unknown>
+  parser_version?: string
+  body_rich?: XiaohongshuRichToken[]
   assets: XiaohongshuArchiveAsset[]
+}
+
+export type XiaohongshuArchiveBatch = {
+  id: string
+  status: string
+  selected_count: number
+  counts: Record<'selected' | 'waiting' | 'running' | 'complete' | 'partial' | 'paused' | 'failed' | 'invalid', number>
+  items: Array<{ id: string; ordinal: number; extraction_id: string; url: string; title: string; status: string; progress?: { message?: string } }>
 }
 
 export type XiaohongshuArchiveJob = {
@@ -370,6 +394,9 @@ export type TopicRadarRun = {
     query?: string
     total?: number
     new_count?: number
+    visible_signal_count?: number
+    cached_signal_count?: number
+    public_signal_count?: number
     platforms?: TopicRadarPlatformSummary[]
     /** A short list of content angles picked from the profile-aware daily scan. */
     recommendations?: TopicRadarRecommendation[]
