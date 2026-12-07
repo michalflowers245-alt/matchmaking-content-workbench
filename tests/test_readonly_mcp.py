@@ -100,6 +100,7 @@ def test_stdio_protocol_lists_tools(tmp_path: Path):
     assert "search_knowledge" in names
     assert "get_task_result" in names
     assert "list_verified_xhs_archives" in names
+    assert "read_xhs_archive_body" in names
 
 
 def test_verified_archive_tool_returns_body_and_asset_evidence(tmp_path: Path):
@@ -111,6 +112,52 @@ def test_verified_archive_tool_returns_body_and_asset_evidence(tmp_path: Path):
 
     assert result["supported"] is True
     assert result["items"][0]["post_id"] == result["items"][0]["observed_post_id"] == "p1"
-    assert result["items"][0]["body_raw"] == "第一行\n第二行"
+    assert result["items"][0]["body_preview"] == "第一行\n第二行"
+    assert result["items"][0]["body_preview_truncated"] is False
     assert result["items"][0]["assets"][0]["ordinal"] == 1
     assert result["items"][0]["assets"][0]["sha256"] == "imagehash"
+
+
+def test_archive_body_pages_preserve_exact_text_and_emoji_clusters(tmp_path: Path):
+    path = tmp_path / "copy.sqlite3"
+    make_db(path)
+    original = "  首行不去空格\n" + "👩🏽‍💻" * 8 + "\n末行  "
+    with sqlite3.connect(path) as db:
+        db.execute("UPDATE xhs_archive_versions SET body_raw=? WHERE id='a1'", (original,))
+        db.commit()
+    store = mcp.ReadOnlyStore(path, tmp_path / "audit.log")
+    chunks: list[str] = []
+    cursor = None
+    while True:
+        page = store.call("read_xhs_archive_body", {
+            "workspace_id": "ws1", "archive_id": "a1", "field": "raw",
+            "cursor": cursor, "max_chars": 7,
+        })
+        chunks.append(page["text_chunk"])
+        cursor = page["next_cursor"]
+        if not cursor:
+            assert page["total_chars"] == len(original)
+            break
+    assert "".join(chunks) == original
+    assert all(not chunk.endswith("\u200d") for chunk in chunks[:-1])
+
+
+def test_archive_list_cursor_reaches_rows_beyond_one_hundred(tmp_path: Path):
+    path = tmp_path / "copy.sqlite3"
+    make_db(path)
+    with sqlite3.connect(path) as db:
+        for number in range(1, 106):
+            db.execute("INSERT INTO xhs_post_extractions VALUES (?,?,?,?,?,?,?)", (f"x{number+1}", "ws1", f"https://www.xiaohongshu.com/explore/p{number+1}", f"帖{number+1}", "作者", 1, 1))
+            db.execute("INSERT INTO xhs_archive_versions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (f"a{number+1:03d}", "ws1", f"x{number+1}", f"p{number+1}", f"p{number+1}", "正文", "正文", "embedded_state", "COMPLETE", "VERIFIED", "hash", "manifest", f"2026-09-17T12:{number:03d}:00", "v2.2"))
+        db.commit()
+    store = mcp.ReadOnlyStore(path, tmp_path / "audit.log")
+    seen: list[str] = []
+    cursor = None
+    while True:
+        page = store.call("list_verified_xhs_archives", {"workspace_id": "ws1", "limit": 20, "cursor": cursor})
+        seen.extend(item["id"] for item in page["items"])
+        cursor = page["next_cursor"]
+        if not cursor:
+            break
+    assert len(seen) == 106
+    assert len(set(seen)) == 106

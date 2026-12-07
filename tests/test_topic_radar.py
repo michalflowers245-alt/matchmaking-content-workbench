@@ -97,12 +97,16 @@ def test_ip_daily_radar_derives_only_broad_terms_and_never_saves_profile_text(tm
     assert summary["profile_based"] is True
     assert [item["platform"] for item in summary["platforms"]] == ["xiaohongshu", "douyin"]
     recommendations = summary["recommendations"]
-    assert len(recommendations) >= 6
+    # The fake browser exposes exactly one real post per platform.  The UI
+    # must not pad that with profile-only cards which have no matching body.
+    assert len(recommendations) == 2
     assert {item["persona"] for item in recommendations}.issuperset({
         "柚子皮 · 同城线下相亲", "小豆子 · 女性脱单红娘",
     })
     assert public_search.calls == []
     for recommendation in recommendations:
+        assert recommendation["evidence_url"]
+        assert recommendation["source_urls"] == [recommendation["evidence_url"]]
         links = recommendation["platform_search_links"]
         assert [item["platform"] for item in links] == ["douyin", "xiaohongshu"]
         assert [urlsplit(item["url"]).hostname for item in links] == ["www.douyin.com", "www.xiaohongshu.com"]
@@ -113,6 +117,39 @@ def test_ip_daily_radar_derives_only_broad_terms_and_never_saves_profile_text(tm
 
     repeat = service.run_monitor(monitor["id"], workspace["id"])
     assert repeat["items"][0]["is_new"] == 0
+
+
+def test_daily_radar_keeps_the_full_xhs_page_for_automatic_body_archiving(tmp_path: Path):
+    class DenseBrowser:
+        def search(self, platform: str, query: str, limit: int = 12):
+            count = min(limit, 14 if platform == "xiaohongshu" else 8)
+            prefix = "explore" if platform == "xiaohongshu" else "video"
+            return [{
+                "source_key": f"{platform}-{index}",
+                "title": f"长沙热门帖子 {index}" if platform == "xiaohongshu" else f"脱单热门视频 {index}",
+                "url": f"https://www.{platform}.com/{prefix}/{index:024d}",
+                "excerpt": "平台搜索页可见内容",
+                "author": "平台作者",
+                "published_at": None,
+                "metrics": {"likes": 1000 - index},
+                "raw": {"rank": index + 1, "collection": "visible_search_card"},
+            } for index in range(count)]
+
+    db = Database(tmp_path / "daily-full-page.sqlite3")
+    db.initialize()
+    service = TopicRadarService(db=db, public_search=FakePublicSearch(), browser_collector=DenseBrowser())
+    workspace = db.create_workspace("每日全部原帖")
+    db.execute(
+        "UPDATE brand_profiles SET profile_json=? WHERE workspace_id=?",
+        (json_dumps({"common_info": "我在长沙做相亲、脱单与线下交友内容"}), workspace["id"]),
+    )
+
+    monitor = service.ensure_ip_daily_monitor(workspace["id"])
+    run = service.run_monitor(monitor["id"], workspace["id"])
+    xhs_items = [item for item in run["items"] if item["platform"] == "xiaohongshu"]
+
+    assert len(xhs_items) == 12
+    assert all(item["source_mode"] == "visible_browser" for item in xhs_items)
 
 
 def test_one_off_topic_discovery_returns_sources_and_copy_ready_angles(tmp_path: Path):
@@ -128,6 +165,8 @@ def test_one_off_topic_discovery_returns_sources_and_copy_ready_angles(tmp_path:
     assert result["search_mode"] == "visible_browser"
     assert result["source_count"] == 2
     assert result["visible_source_count"] == 2
+    assert len(result["angles"]) == result["source_count"]
+    assert all(item.get("evidence_url") for item in result["angles"])
     assert result["angles"][0]["topic"] == "同城相亲活动"
     assert [item["platform"] for item in result["platform_search_links"]] == ["douyin", "xiaohongshu"]
     assert result["angles"][0]["source_urls"][0].startswith("https://www.")

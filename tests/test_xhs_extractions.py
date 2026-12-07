@@ -98,15 +98,13 @@ def test_xhs_extraction_saves_actionable_failure(tmp_path: Path):
     assert result["diagnostics"] == {"error_code": "login_required"}
 
 
-def test_radar_results_queue_and_extract_xhs_copy_automatically(tmp_path: Path):
+def test_radar_results_queue_strict_archives_and_skips_candidates_without_spending_budget(tmp_path: Path):
     db = Database(tmp_path / "xhs-auto.sqlite3")
     db.initialize()
     workspace = db.create_workspace("自动提取")
-    collector = FakeDetailCollector()
-    service = XiaohongshuExtractionService(db=db, collector=collector)
-    service.start()
-    try:
-        added = service.enqueue_results(workspace["id"], {
+    service = XiaohongshuExtractionService(db=db, collector=FakeDetailCollector())
+    queued: list[tuple[str, str]] = []
+    added = service.enqueue_results(workspace["id"], {
             "topic": "线下相亲",
             "sources": [{
                 "platform": "xiaohongshu",
@@ -114,21 +112,38 @@ def test_radar_results_queue_and_extract_xhs_copy_automatically(tmp_path: Path):
                 "title": "第一次参加线下相亲",
                 "metadata": {"platform": "xiaohongshu"},
             }],
-        })
-        assert added == 1
-        deadline = time.monotonic() + 3
-        result = None
-        while time.monotonic() < deadline:
-            result = service.get(workspace["id"], POST_URL)
-            if result and result["status"] == "success":
-                break
-            time.sleep(0.02)
-        assert result and result["status"] == "success"
-        assert result["merged_copy"]
-        assert result["url"] == POST_URL
-        assert collector.contexts == [("线下相亲", "第一次参加线下相亲")]
-    finally:
-        service.stop()
+        }, archive_enqueue=lambda workspace_id, extraction_id: queued.append((workspace_id, extraction_id)))
+    assert added == 1
+    result = service.get(workspace["id"], POST_URL)
+    assert result and result["status"] == "ready_to_archive"
+    assert queued == [(workspace["id"], result["id"])]
+
+
+def test_radar_results_automatically_queue_every_visible_xhs_post(tmp_path: Path):
+    db = Database(tmp_path / "xhs-auto-all.sqlite3")
+    db.initialize()
+    workspace = db.create_workspace("全部自动归档")
+    service = XiaohongshuExtractionService(db=db, collector=FakeDetailCollector())
+    queued: list[tuple[str, str]] = []
+    sources = [
+        {
+            "platform": "xiaohongshu",
+            "url": f"https://www.xiaohongshu.com/explore/68c6f07d000000001d01ab{i:02d}",
+            "title": f"第 {i + 1} 篇原帖",
+            "metadata": {"platform": "xiaohongshu"},
+        }
+        for i in range(8)
+    ]
+
+    added = service.enqueue_results(
+        workspace["id"],
+        {"topic": "线下相亲", "sources": sources},
+        archive_enqueue=lambda workspace_id, extraction_id: queued.append((workspace_id, extraction_id)),
+    )
+
+    assert added == 8
+    assert len(queued) == 8
+    assert len(service.list(workspace["id"])) == 8
 
 
 def test_xhs_extraction_http_api_uses_original_workbench_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
